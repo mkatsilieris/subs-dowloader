@@ -1,10 +1,11 @@
 """Download orchestration: ties together scanning, metadata, providers, and file saving."""
 
 import logging
+import re
 from dataclasses import dataclass, field
 from pathlib import Path
 
-from .config import LANGUAGE_DISPLAY, SUBS_FOLDER_NAME
+from .config import LANGUAGE_DISPLAY, SUBS_FOLDER_NAME, normalize_language
 from .exceptions import DownloadError, ProviderError, SubsDownloaderError
 from .metadata import compute_hash, parse_video_name
 from .providers import AbstractProvider, SubtitleResult
@@ -33,14 +34,13 @@ class Summary:
     results: list[DownloadResult] = field(default_factory=list)
 
 
-def _get_next_counter(subs_dir: Path, video_stem: str, lang_display: str) -> int:
-    """Find the next available counter for a subtitle file."""
-    counter = 1
-    while True:
-        filename = f"{video_stem}.{lang_display}.{counter:03d}.srt"
-        if not (subs_dir / filename).exists():
-            return counter
-        counter += 1
+def _find_existing(subs_dir: Path, video_stem: str, lang_display: str) -> str | None:
+    """Return the name of a subtitle this video already has in the language, with any counter."""
+    if not subs_dir.is_dir():
+        return None
+    pattern = re.compile(re.escape(f"{video_stem}.{lang_display}.") + r"\d{3}\.srt", re.IGNORECASE)
+    names = sorted(p.name for p in subs_dir.iterdir())
+    return next((name for name in names if pattern.fullmatch(name)), None)
 
 
 def _pick_best(results: list[SubtitleResult], language: str) -> SubtitleResult | None:
@@ -74,6 +74,22 @@ def process_video(
     result = DownloadResult(video=video)
     video_stem = video.stem
     subs_dir = video.parent / SUBS_FOLDER_NAME
+    languages = list(dict.fromkeys(normalize_language(lang) for lang in languages))
+
+    # Leave out what is already there, before a search or download uses up the API quota
+    if not overwrite:
+        missing = []
+        for lang in languages:
+            existing = _find_existing(subs_dir, video_stem, LANGUAGE_DISPLAY.get(lang, lang.upper()))
+            if existing:
+                logger.info("Already exists, skipping: %s", existing)
+                result.skipped.append(existing)
+            else:
+                missing.append(lang)
+        languages = missing
+        if not languages:
+            return result
+
     meta = parse_video_name(video)
 
     # Try to compute file hash
@@ -122,20 +138,8 @@ def process_video(
             result.skipped.append(f"No {lang_display} subtitles found")
             continue
 
-        # Determine output path
-        if overwrite:
-            counter = 1
-        else:
-            counter = _get_next_counter(subs_dir, video_stem, lang_display)
-
-        filename = f"{video_stem}.{lang_display}.{counter:03d}.srt"
+        filename = f"{video_stem}.{lang_display}.001.srt"
         output_path = subs_dir / filename
-
-        # Check if we should skip
-        if not overwrite and output_path.exists():
-            logger.info("Already exists, skipping: %s", filename)
-            result.skipped.append(filename)
-            continue
 
         if dry_run:
             logger.info("[DRY RUN] Would download: %s (from %s)", filename, best.provider)

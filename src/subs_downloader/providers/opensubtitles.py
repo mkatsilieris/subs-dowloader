@@ -6,7 +6,7 @@ import time
 
 import httpx
 
-from ..config import OPENSUBTITLES_BASE_URL
+from ..config import OPENSUBTITLES_BASE_URL, OPENSUBTITLES_LANGUAGES, normalize_language
 from ..exceptions import AuthenticationError, DownloadError, ProviderError, RateLimitError
 from . import AbstractProvider, SubtitleResult, register_provider
 
@@ -14,6 +14,23 @@ logger = logging.getLogger(__name__)
 
 MAX_RETRIES = 3
 RETRY_BACKOFF = 1.5  # seconds, multiplied each retry
+
+
+def _languages_param(languages: list[str]) -> str:
+    """The languages as the API wants them: two-letter codes, sorted."""
+    codes = (normalize_language(lang) for lang in languages)
+    return ",".join(sorted({OPENSUBTITLES_LANGUAGES.get(code, code) for code in codes}))
+
+
+def _json(response: httpx.Response) -> dict:
+    """The JSON object of a response, or a ProviderError when it is something else."""
+    try:
+        data = response.json()
+    except ValueError as e:
+        raise ProviderError("OpenSubtitles sent a reply that is not JSON") from e
+    if not isinstance(data, dict):
+        raise ProviderError("OpenSubtitles sent an unexpected reply")
+    return data
 
 
 @register_provider("opensubtitles")
@@ -47,6 +64,8 @@ class OpenSubtitlesProvider(AbstractProvider):
                 "User-Agent": "subs-downloader v0.1.0",
             },
             timeout=30.0,
+            # The API redirects when it wants the parameters written differently
+            follow_redirects=True,
         )
 
     def _rate_limit(self):
@@ -72,11 +91,20 @@ class OpenSubtitlesProvider(AbstractProvider):
                 if response.status_code == 401:
                     raise AuthenticationError("Authentication failed. Check your API key.")
 
+                if response.status_code >= 500 and attempt < MAX_RETRIES - 1:
+                    wait = RETRY_BACKOFF * (2**attempt)
+                    logger.warning("Server error %d, retrying in %.1fs", response.status_code, wait)
+                    time.sleep(wait)
+                    continue
+
+                if response.status_code == 406:
+                    raise ProviderError("Download quota used up (HTTP 406). Try again later.")
+
                 response.raise_for_status()
                 return response
 
-            except httpx.HTTPStatusError:
-                raise
+            except httpx.HTTPStatusError as e:
+                raise ProviderError(f"OpenSubtitles answered HTTP {e.response.status_code}") from e
             except httpx.HTTPError as e:
                 if attempt < MAX_RETRIES - 1:
                     wait = RETRY_BACKOFF * (2**attempt)
@@ -100,7 +128,7 @@ class OpenSubtitlesProvider(AbstractProvider):
         response = self._request(
             "POST", "/login", json={"username": self.username, "password": self.password}
         )
-        data = response.json()
+        data = _json(response)
         self.token = data.get("token")
         if self.token:
             self.client.headers["Authorization"] = f"Bearer {self.token}"
@@ -113,7 +141,7 @@ class OpenSubtitlesProvider(AbstractProvider):
         results = []
         for item in data.get("data", []):
             attrs = item.get("attributes", {})
-            lang = attrs.get("language", "")
+            lang = normalize_language(attrs.get("language") or "")
             files = attrs.get("files", [])
             if not files:
                 continue
@@ -146,10 +174,10 @@ class OpenSubtitlesProvider(AbstractProvider):
 
         params = {
             "moviehash": file_hash,
-            "languages": ",".join(languages),
+            "languages": _languages_param(languages),
         }
         response = self._request("GET", "/subtitles", params=params)
-        results = self._parse_results(response.json())
+        results = self._parse_results(_json(response))
         logger.debug("Hash search returned %d results", len(results))
         return results
 
@@ -162,7 +190,7 @@ class OpenSubtitlesProvider(AbstractProvider):
 
         params: dict = {
             "query": query,
-            "languages": ",".join(languages),
+            "languages": _languages_param(languages),
         }
         if season is not None:
             params["season_number"] = season
@@ -170,7 +198,7 @@ class OpenSubtitlesProvider(AbstractProvider):
             params["episode_number"] = episode
 
         response = self._request("GET", "/subtitles", params=params)
-        results = self._parse_results(response.json())
+        results = self._parse_results(_json(response))
         logger.debug("Name search returned %d results", len(results))
         return results
 
@@ -183,7 +211,7 @@ class OpenSubtitlesProvider(AbstractProvider):
 
         logger.debug("Downloading subtitle file_id=%d", subtitle.file_id)
         response = self._request("POST", "/download", json={"file_id": subtitle.file_id})
-        data = response.json()
+        data = _json(response)
 
         download_link = data.get("link")
         if not download_link:
@@ -191,8 +219,13 @@ class OpenSubtitlesProvider(AbstractProvider):
 
         # Download the actual subtitle file from the CDN link
         self._rate_limit()
-        file_response = httpx.get(download_link, timeout=30.0, follow_redirects=True)
-        file_response.raise_for_status()
+        try:
+            file_response = httpx.get(download_link, timeout=30.0, follow_redirects=True)
+            file_response.raise_for_status()
+        except httpx.HTTPStatusError as e:
+            raise DownloadError(f"Subtitle file answered HTTP {e.response.status_code}") from e
+        except httpx.HTTPError as e:
+            raise DownloadError(f"Subtitle file could not be fetched: {e}") from e
 
         remaining = data.get("remaining")
         if remaining is not None:

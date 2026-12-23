@@ -64,7 +64,7 @@ uv run subs-dl /path/to/videos --overwrite
 | Option | Default | Description |
 |---|---|---|
 | `path` | `.` | Directory to scan for video files |
-| `--languages` | `eng ell` | Subtitle languages (ISO 639-2/B codes) |
+| `--languages` | `eng ell` | Subtitle languages (`eng`/`en`, `ell`/`el`/`gre`) |
 | `--dry-run` | off | Show what would be downloaded without downloading |
 | `--overwrite` | off | Overwrite existing subtitle files |
 | `--verbose`, `-v` | off | Enable debug logging |
@@ -87,7 +87,9 @@ movies/
     The.Matrix.1999.1080p.GR.001.srt
 ```
 
-If multiple subtitles exist for the same language, the counter increments (`002`, `003`, etc.).
+A video that already has a subtitle in a language (`001`, `002`, ...) is skipped for that language, without using
+the API quota. `--overwrite` downloads it again into `001`. If the API fails for one video, the error is reported
+and the run continues with the next one.
 
 ## How It Works
 
